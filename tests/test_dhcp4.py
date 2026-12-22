@@ -1,3 +1,4 @@
+import ctypes
 import socket
 import unittest
 from unittest.mock import Mock, patch
@@ -6,7 +7,7 @@ from scapy.layers.dhcp import BOOTP, DHCP
 from scapy.layers.inet import IP, UDP
 from scapy.layers.l2 import Ether
 
-from src.dhcp4 import DhcpClient4
+from src.dhcp4 import DhcpClient4, _SockFprog
 
 
 MAC = b"\x02\x00\x00\x00\x00\x01"
@@ -48,6 +49,9 @@ class Transport:
 
     def bind(self, address):
         self.bound = address
+
+    def setsockopt(self, level, option, value):
+        pass
 
     def getsockname(self):
         return ("eth-test", 0, 0, 1, MAC)
@@ -346,6 +350,110 @@ class Dhcp4Tests(unittest.TestCase):
         packet = Ether(reply())
         packet[UDP].chksum = 0
         self.assertIsNotNone(self.client._decode(bytes(packet), 123, MAC))
+
+    def filter_instructions(self):
+        captured = []
+        transport = Mock()
+        def capture(level, option, value):
+            self.assertEqual((level, option), (socket.SOL_SOCKET, 26))
+            self.assertIsInstance(value, bytes)
+            self.assertEqual(len(value), ctypes.sizeof(_SockFprog))
+            program = _SockFprog.from_buffer_copy(value)
+            captured.extend((instruction.code, instruction.jt, instruction.jf,
+                             instruction.k)
+                            for instruction in program.filter[:program.len])
+        transport.setsockopt.side_effect = capture
+        self.client._attach_filter(transport)
+        transport.setsockopt.assert_called_once()
+        return captured
+
+    @staticmethod
+    def evaluate_filter(instructions, data):
+        accumulator = index = pc = 0
+        while pc < len(instructions):
+            code, jt, jf, value = instructions[pc]
+            pc += 1
+            if code in (0x28, 0x30, 0x48, 0xb1):
+                offset = value + (index if code == 0x48 else 0)
+                size = 2 if code in (0x28, 0x48) else 1
+                if offset + size > len(data):
+                    return 0
+                loaded = int.from_bytes(data[offset:offset + size], "big")
+                if code == 0xb1:
+                    index = (loaded & 15) * 4
+                else:
+                    accumulator = loaded
+            elif code == 0x54:
+                accumulator &= value
+            elif code in (0x15, 0x35, 0x45):
+                condition = {0x15: accumulator == value,
+                             0x35: accumulator >= value,
+                             0x45: bool(accumulator & value)}[code]
+                pc += jt if condition else jf
+            elif code == 0x06:
+                return value
+            else:
+                raise AssertionError("unexpected filter instruction")
+        raise AssertionError("filter did not terminate")
+
+    def test_attached_kernel_filter_accepts_only_unfragmented_dhcp_replies(self):
+        instructions = self.filter_instructions()
+        packet = reply()
+        self.assertGreater(self.evaluate_filter(instructions, packet), 0)
+        for offset, value in [(12, 0x86), (14, 0x65), (14, 0x44),
+                              (23, 6), (20, 0x20), (20, 1), (21, 1),
+                              (34, 1), (35, 68), (36, 1), (37, 67)]:
+            with self.subTest(offset=offset, value=value):
+                changed = bytearray(packet)
+                changed[offset] = value
+                self.assertEqual(self.evaluate_filter(instructions, changed), 0)
+        for size in range(38):
+            self.assertEqual(self.evaluate_filter(instructions, packet[:size]), 0)
+        packet_df = bytearray(packet)
+        packet_df[20] = 0x40
+        self.assertGreater(self.evaluate_filter(instructions, packet_df), 0)
+
+    def test_kernel_filter_and_decoder_handle_variable_ip_header_size(self):
+        packet = Ether(reply())
+        packet[IP].options = b"\x01" * 4
+        del packet[IP].ihl
+        del packet[IP].len
+        del packet[IP].chksum
+        raw = bytes(packet)
+        self.assertGreater(self.evaluate_filter(self.filter_instructions(), raw), 0)
+        self.assertIsNotNone(self.client._decode(raw, 123, MAC))
+        changed = bytearray(raw)
+        changed[41] = 67
+        self.assertEqual(self.evaluate_filter(self.filter_instructions(), changed), 0)
+        self.assertIsNone(self.client._decode(changed, 123, MAC))
+
+    def test_cheap_guard_discards_unrelated_traffic_without_scapy_parsing(self):
+        packet = bytearray(reply())
+        packet[23] = 6
+        with patch("src.dhcp4.Ether", side_effect=AssertionError("Scapy invoked")):
+            self.assertIsNone(self.client._decode(bytes(packet), 123, MAC))
+            self.assertIsNone(self.client._decode(b"", 123, MAC))
+            packet[23] = 17
+            packet[37] = 67
+            self.assertIsNone(self.client._decode(bytes(packet), 123, MAC))
+
+    def test_filter_attach_failure_closes_socket_and_propagates_for_retry(self):
+        transport = Mock()
+        transport.setsockopt.side_effect = OSError("filter rejected")
+        with patch("src.dhcp4.socket.socket", return_value=transport), \
+                self.assertRaises(OSError):
+            self.client._run(Mock())
+        transport.bind.assert_not_called()
+        transport.close.assert_called_once()
+
+    def test_bound_client_drains_unsolicited_reply_without_scapy_parsing(self):
+        def callback(fields):
+            if fields["reason"] == "BOUND":
+                self.last_transport.queue.append(reply())
+        self.callback.side_effect = callback
+        with patch.object(self.client, "_decode", wraps=self.client._decode) as decode:
+            self.run_client(self.exchange)
+        self.assertEqual(decode.call_count, 2)
 
 
 if __name__ == "__main__":

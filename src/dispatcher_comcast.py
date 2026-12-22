@@ -71,8 +71,7 @@ class Dispatcher(BaseDispatcher):
 
         with self.client_lock:
             if name == self.wan_interface:
-                self.wan_dhclient4.stop()
-                self.wan_dhclient6.stop()
+                self._stop_clients()
             with self.lock:
                 if name == self.wan_interface:
                     self.update_tayga()
@@ -86,13 +85,28 @@ class Dispatcher(BaseDispatcher):
         super(Dispatcher, self).shutdown()
 
         with self.client_lock:
-            self.wan_dhclient4.shutdown()
-            self.wan_dhclient6.shutdown()
+            self._stop_clients(shutdown=True)
             with self.lock:
                 for addr in list(self.my_wan_ip4_addresses.keys()):
                     self.remove_ip4_addr(addr)
+                for prefix in list(self.my_wan_ip6_prefixes):
+                    self.handle_dhclient6_command_old_ip6_prefix({
+                        'old_ip6_prefix': str(prefix),
+                    })
+                self.my_rdnss.clear()
+                self.update_lan_ext()
                 self.tayga.shutdown()
                 self.isc_bind.shutdown()
+
+    def _stop_clients(self, shutdown=False):
+        for client in (self.wan_dhclient4, self.wan_dhclient6):
+            try:
+                if shutdown:
+                    client.shutdown()
+                else:
+                    client.stop()
+            except RuntimeError:
+                logging.exception('DHCP worker stop failed')
 
     def status(self) -> None:
         logging.info('Status: my WAN ip4 addresses: %s' % self.my_wan_ip4_addresses)
@@ -110,6 +124,8 @@ class Dispatcher(BaseDispatcher):
             return
 
         with self.lock:
+            if self.shutdown_event.is_set():
+                return
             if reason in ['BOUND6', 'RENEW6', 'REBIND6', 'REBOOT6']:
                 self.handle_dhclient6_command_old_ip6_rdnss(command_obj)
                 self.handle_dhclient6_command_old_ip6_prefix(command_obj)
@@ -211,6 +227,8 @@ class Dispatcher(BaseDispatcher):
             return
 
         with self.lock:
+            if self.shutdown_event.is_set():
+                return
             if reason in ['PREINIT', 'BOUND', 'RENEW', 'REBIND', 'REBOOT']:
                 self.handle_dhclient4_command_old_ip_address(command_obj)
                 self.handle_dhclient4_command_new_ip_address(command_obj)

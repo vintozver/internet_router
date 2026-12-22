@@ -1,5 +1,6 @@
 """A DHCPv4 client with an Ethernet bootstrap transport."""
 
+import ctypes
 import ipaddress
 import random
 import select
@@ -15,10 +16,54 @@ from scapy.utils import checksum
 from .dhcp_common import DhcpWorker
 
 
+class _SockFilter(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+                ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint32)]
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort),
+                ("filter", ctypes.POINTER(_SockFilter))]
+
+
+# Ethernet IPv4, version 4, IHL >= 5, UDP, no fragments, server -> client ports.
+# All failed checks jump to the final RET 0. IND uses the variable IP header size.
+_DHCP_FILTER = (
+    (0x28, 0, 0, 12),
+    (0x15, 0, 16, 0x0800),
+    (0x30, 0, 0, 14),
+    (0x54, 0, 0, 0xf0),
+    (0x15, 0, 13, 0x40),
+    (0x30, 0, 0, 14),
+    (0x54, 0, 0, 0x0f),
+    (0x35, 0, 10, 5),
+    (0x30, 0, 0, 23),
+    (0x15, 0, 8, 17),
+    (0x28, 0, 0, 20),
+    (0x45, 6, 0, 0x3fff),
+    (0xb1, 0, 0, 14),
+    (0x48, 0, 0, 14),
+    (0x15, 0, 3, 67),
+    (0x48, 0, 0, 16),
+    (0x15, 0, 1, 68),
+    (0x06, 0, 0, 65535),
+    (0x06, 0, 0, 0),
+)
+
+
 class DhcpClient4(DhcpWorker):
     version = 4
     _state_name = "dhcp4_lease"
     _max_attempts = 4
+
+    @staticmethod
+    def _attach_filter(transport):
+        instructions = (_SockFilter * len(_DHCP_FILTER))(
+            *(_SockFilter(*entry) for entry in _DHCP_FILTER))
+        program = _SockFprog(len(instructions), instructions)
+        # Linux copies instructions synchronously; keep both ctypes objects alive
+        # until setsockopt returns. This does not require libpcap or a compiler.
+        transport.setsockopt(socket.SOL_SOCKET, 26, bytes(program))
 
     @staticmethod
     def _address(value):
@@ -66,6 +111,14 @@ class DhcpClient4(DhcpWorker):
         return result
 
     def _decode(self, data, xid, mac):
+        if (len(data) < 282 or data[12:14] != b"\x08\x00"
+                or data[14] >> 4 != 4 or (data[14] & 15) < 5
+                or data[23] != 17 or data[20] & 0x3f or data[21]):
+            return None
+        udp_offset = 14 + (data[14] & 15) * 4
+        if (len(data) < udp_offset + 248
+                or data[udp_offset:udp_offset + 4] != b"\x00\x43\x00\x44"):
+            return None
         try:
             packet = Ether(data)
             if packet.type != 0x0800 or not packet.haslayer(IP):
@@ -204,6 +257,7 @@ class DhcpClient4(DhcpWorker):
         try:
             transport = socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
                                       socket.htons(0x0800))
+            self._attach_filter(transport)
             transport.bind((self.wan_interface, 0))
             mac = transport.getsockname()[4]
             if len(mac) != 6:
@@ -267,9 +321,12 @@ class DhcpClient4(DhcpWorker):
                 if not ready:
                     continue
                 try:
-                    reply = self._decode(transport.recv(65535), xid, mac)
+                    data = transport.recv(65535)
                 except BlockingIOError:
                     continue
+                if phase == "BOUND":
+                    continue
+                reply = self._decode(data, xid, mac)
                 # A reply arriving at the deadline cannot revive an expired lease.
                 if active and time.monotonic() >= deadlines[2]:
                     continue

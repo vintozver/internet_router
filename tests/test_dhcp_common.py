@@ -110,8 +110,12 @@ class DispatcherTests(unittest.TestCase):
         dispatcher.lan_interface = 'lan0'
         dispatcher.update_tayga = Mock()
         dispatcher.update_isc_bind = Mock()
+        dispatcher.update_lan_ext = Mock()
         dispatcher.wan_dhclient4 = Mock()
         dispatcher.wan_dhclient6 = Mock()
+        dispatcher.my_wan_ip4_addresses = {}
+        dispatcher.my_wan_ip6_prefixes = {}
+        dispatcher.my_rdnss = set()
         return dispatcher
 
     def test_interface_stop_does_not_hold_callback_lock(self):
@@ -144,6 +148,43 @@ class DispatcherTests(unittest.TestCase):
         dispatcher.tayga.shutdown.assert_called_once()
         dispatcher.add_interface(1, 'wan0')
         dispatcher.wan_dhclient4.start.assert_not_called()
+
+    def test_worker_timeout_does_not_skip_other_shutdowns(self):
+        dispatcher = self.dispatcher()
+        dispatcher.wan_dhclient4.shutdown.side_effect = RuntimeError('blocked callback')
+        dispatcher.tayga = Mock()
+        dispatcher.isc_bind = Mock()
+        with self.assertLogs(level='ERROR'):
+            dispatcher.shutdown()
+        dispatcher.wan_dhclient6.shutdown.assert_called_once()
+        dispatcher.tayga.shutdown.assert_called_once()
+        dispatcher.isc_bind.shutdown.assert_called_once()
+
+    def test_late_callbacks_cannot_reinstall_state_during_shutdown(self):
+        dispatcher = self.dispatcher()
+        dispatcher.shutdown_event.set()
+        dispatcher.handle_dhclient4_command_new_ip_address = Mock()
+        dispatcher.handle_dhclient6_command_new_ip6_prefix = Mock()
+        dispatcher.handle_dhclient4_command({'reason': 'BOUND'})
+        dispatcher.handle_dhclient6_command({'reason': 'BOUND6'})
+        dispatcher.handle_dhclient4_command_new_ip_address.assert_not_called()
+        dispatcher.handle_dhclient6_command_new_ip6_prefix.assert_not_called()
+
+    def test_shutdown_explicitly_removes_prefix_and_dns(self):
+        dispatcher = self.dispatcher()
+        prefix = ipaddress.IPv6Network('2001:db8::/64')
+        dispatcher.my_lan_ip6_prefix = prefix
+        dispatcher.my_wan_ip6_prefixes = {prefix: {}}
+        dispatcher.my_rdnss = {ipaddress.IPv6Address('2001:db8::53')}
+        dispatcher.tayga = Mock()
+        dispatcher.isc_bind = Mock()
+        with patch.object(self.module.pyroute2, 'IPRoute') as route:
+            route.return_value.__enter__.return_value.link_lookup.return_value = [1]
+            dispatcher.shutdown()
+        self.assertEqual(dispatcher.my_wan_ip6_prefixes, {})
+        self.assertEqual(dispatcher.my_rdnss, set())
+        self.assertIsNone(dispatcher.my_lan_ip6_prefix)
+        dispatcher.update_lan_ext.assert_called_once()
 
     def test_optional_ipv4_dns_and_routers_may_be_absent(self):
         dispatcher = self.dispatcher()

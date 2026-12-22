@@ -144,10 +144,21 @@ class Dhcp6Tests(unittest.TestCase):
         self.assertEqual(self.client.duid[:2], b"\0\4")
 
     def test_corrupt_identity_is_replaced(self):
+        lease = dict(self.decode(self.response()), acquired=self.clock.time())
+        self.client._save_state("dhcp6_lease", lease)
         self.client._save_state("dhcp6_identity", {"duid": "bad", "iaid": []})
         again = DhcpClient6(self.directory.name, "wan-test", lambda event: None)
         self.assertEqual(len(again.duid), 18)
         self.assertNotEqual(self.client.duid, again.duid)
+        self.assertIsNone(again._load_state("dhcp6_lease"))
+
+    def test_missing_identity_discards_lease_for_old_identity(self):
+        lease = dict(self.decode(self.response()), acquired=self.clock.time())
+        self.client._save_state("dhcp6_lease", lease)
+        self.client._delete_state("dhcp6_identity")
+        again = DhcpClient6(self.directory.name, "wan-test", lambda event: None)
+        self.assertNotEqual(self.client.duid, again.duid)
+        self.assertIsNone(again._load_state("dhcp6_lease"))
 
     def test_acquisition_emits_one_prefix_and_stop_removes_it(self):
         def respond(data, sock):
@@ -242,6 +253,15 @@ class Dhcp6Tests(unittest.TestCase):
         self.assertEqual(lease["t1"], 3)
         self.assertAlmostEqual(lease["t2"], 4.8)
 
+    def test_default_rebind_timer_is_bounded_after_explicit_renew_timer(self):
+        for t1 in (700, 950):
+            with self.subTest(t1=t1):
+                lease = self.decode(self.response(
+                    preferred=1000, valid=1000, t1=t1, t2=0))
+                self.assertIsNotNone(lease)
+                self.assertLessEqual(t1, lease["t2"])
+                self.assertLess(lease["t2"], 1000)
+
     def test_dns_options_are_validated_and_optional(self):
         packet = self.response(dns=False)
         self.assertEqual(self.decode(packet)["dns"], [])
@@ -303,6 +323,79 @@ class Dhcp6Tests(unittest.TestCase):
         self.assertIsNone(self.client._load_state("dhcp6_lease"))
         self.assertGreaterEqual(self.clock.now, 12)
 
+    def check_withdrawal(self, kind, status_scope=None):
+        acquired = [False]
+        def respond(data, sock):
+            if data[0] == 1:
+                if acquired[0]:
+                    self.assertIsNone(self.client._load_state("dhcp6_lease"))
+                    self.stop.set()
+                else:
+                    sock.reply(self.response(data, advertised=True))
+            elif data[0] == 3:
+                acquired[0] = True
+                sock.reply(self.response(data))
+            elif data[0] == kind:
+                reply = self.response(data, preferred=0, valid=0, t1=0, t2=0)
+                if status_scope == "top":
+                    reply[DHCP6OptServerId].remove_payload()
+                    reply /= DHCP6OptStatusCode(statuscode=3)
+                elif status_scope == "pd":
+                    reply[DHCP6OptIA_PD].iapdopt = [DHCP6OptStatusCode(statuscode=3)]
+                sock.reply(reply)
+        sock = FakeSocket(self.clock, self.stop, respond)
+        self.run_client(sock)
+        self.assertEqual([event["reason"] for event in self.events], ["BOUND6", "EXPIRE6"])
+        self.assertEqual(self.events[1]["old_ip6_prefix"], "2001:db8:1234::/56")
+        self.assertLess(self.clock.now, 12)
+        self.assertIsNone(self.client._load_state("dhcp6_lease"))
+        self.assertIsNone(self.client._installed)
+
+    def test_renew_withdrawal_expires_immediately_and_reacquires(self):
+        self.check_withdrawal(5)
+
+    def test_rebind_withdrawal_expires_immediately_and_reacquires(self):
+        self.check_withdrawal(6)
+
+    def test_renew_top_level_no_binding_expires_and_reacquires(self):
+        self.check_withdrawal(5, "top")
+
+    def test_rebind_ia_pd_no_binding_expires_and_reacquires(self):
+        self.check_withdrawal(6, "pd")
+
+    def test_no_binding_requires_revalidation_and_matching_identity(self):
+        packet = self.response()
+        packet[DHCP6OptIA_PD].iapdopt = [DHCP6OptStatusCode(statuscode=3)]
+        args = (0x123456, 7, SERVER, "2001:db8:1234::/56")
+        self.assertEqual(self.client._decode(bytes(packet), *args), {"revoked": True})
+        self.assertIsNone(self.decode(packet))
+        self.assertIsNone(self.client._decode(
+            bytes(packet), args[0] ^ 1, *args[1:]))
+        self.assertIsNone(self.client._decode(
+            bytes(packet), *args[:2], OTHER_SERVER, args[-1]))
+        packet[DHCP6OptIA_PD].iaid ^= 1
+        self.assertIsNone(self.client._decode(bytes(packet), *args))
+
+    def test_withdrawal_requires_matching_prefix_identity_and_transaction(self):
+        packet = self.response(preferred=0, valid=0, t1=0, t2=0)
+        args = (0x123456, 7, SERVER, "2001:db8:1234::/56")
+        self.assertEqual(self.client._decode(bytes(packet), *args), {"revoked": True})
+        for value, transaction, expected, server, prefix in (
+            (packet, 0x123457, 7, SERVER, args[-1]),
+            (packet, 0x123456, 7, OTHER_SERVER, args[-1]),
+            (packet, 0x123456, 7, SERVER, "2001:db8:5678::/56"),
+            (packet, 0x123456, 7, SERVER, None),
+            (packet, 0x123456, 2, SERVER, args[-1]),
+            (self.response(preferred=0, valid=0, iaid=self.client.iaid ^ 1),
+             *args),
+            (self.response(preferred=1, valid=0), *args),
+            (packet / DHCP6OptStatusCode(statuscode=6), *args),
+        ):
+            self.assertIsNone(self.client._decode(
+                bytes(value), transaction, expected, server, prefix))
+        malformed_dns = bytes(packet) + b"\0\x17\0\x01\0"
+        self.assertIsNone(self.client._decode(malformed_dns, *args))
+
     def test_restart_rebinds_before_publishing_prefix(self):
         lease = self.decode(self.response())
         lease["acquired"] = self.clock.time() - 2
@@ -330,6 +423,22 @@ class Dhcp6Tests(unittest.TestCase):
         self.assertEqual([data[0] for _, data, _ in sock.sent], [6, 1])
         self.assertIsNone(self.client._load_state("dhcp6_lease"))
 
+    def test_restart_revalidation_silence_is_bounded_for_long_lease(self):
+        lease = self.decode(self.response(
+            preferred=3600, valid=7200, t1=1800, t2=2880))
+        lease["acquired"] = self.clock.time()
+        self.client._save_state("dhcp6_lease", lease)
+        def respond(data, sock):
+            if data[0] == 1:
+                self.assertIsNone(self.client._load_state("dhcp6_lease"))
+                self.stop.set()
+        sock = FakeSocket(self.clock, self.stop, respond)
+        self.run_client(sock)
+        self.assertEqual(self.events, [])
+        self.assertEqual([data[0] for _, data, _ in sock.sent], [6, 6, 6, 1])
+        self.assertGreaterEqual(self.clock.now, 60)
+        self.assertLessEqual(self.clock.now, 61)
+
     def test_invalid_or_expired_saved_leases_are_discarded(self):
         lease = self.decode(self.response())
         lease["acquired"] = self.clock.time()
@@ -339,6 +448,7 @@ class Dhcp6Tests(unittest.TestCase):
             {"dns": ["invalid"]}, {"dns": ["ff02::1"]},
             {"t2": "broken"}, {"valid": -1},
             {"prefix": "fe80::/64"}, {"prefix": "::/64"},
+            {"prefix": "fe00::/8"}, {"prefix": "::ffff:0:0/64"},
             {"server": "invalid"}, {"valid": float("inf")},
         ]
         for update in variants:
