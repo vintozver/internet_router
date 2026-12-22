@@ -1,6 +1,5 @@
 import importlib
 import ipaddress
-import json
 import os
 import tempfile
 import threading
@@ -97,7 +96,9 @@ class WorkerTests(unittest.TestCase):
 class DispatcherTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with patch.dict('sys.modules', {'pyroute2': Mock(), 'nftables': Mock()}):
+        pyroute2 = Mock()
+        pyroute2.NetlinkError = type('NetlinkError', (Exception,), {})
+        with patch.dict('sys.modules', {'pyroute2': pyroute2, 'nftables': Mock()}):
             cls.module = importlib.import_module('src.dispatcher_comcast')
 
     def dispatcher(self):
@@ -165,6 +166,35 @@ class DispatcherTests(unittest.TestCase):
             })
         self.assertEqual(dispatcher.my_lan_ip6_prefix,
                          ipaddress.IPv6Network('2001:db8:1200::/64'))
+
+    def test_removed_interface_still_cleans_ipv4_nat_state(self):
+        dispatcher = self.dispatcher()
+        address = ipaddress.IPv4Address('192.0.2.2')
+        dispatcher.my_wan_ip4_addresses = {
+            address: {'subnet': ipaddress.IPv4Network('192.0.2.0/24'),
+                      'routers': []},
+        }
+        dispatcher.nft = Mock()
+        dispatcher.nft.cmd.return_value = (0, '{"nftables": []}', '')
+        with patch.object(self.module.pyroute2, 'IPRoute') as route:
+            route.return_value.__enter__.return_value.link_lookup.return_value = []
+            dispatcher.remove_ip4_addr(address)
+        self.assertEqual(dispatcher.my_wan_ip4_addresses, {})
+        dispatcher.nft.cmd.assert_called_once_with('list table ip nat')
+
+    def test_removed_lan_still_cleans_prefix_state(self):
+        dispatcher = self.dispatcher()
+        prefix = ipaddress.IPv6Network('2001:db8::/64')
+        dispatcher.my_lan_ip6_prefix = prefix
+        dispatcher.my_wan_ip6_prefixes = {prefix: {}}
+        with patch.object(self.module.pyroute2, 'IPRoute') as route:
+            route.return_value.__enter__.return_value.link_lookup.return_value = []
+            with self.assertLogs(level='ERROR'):
+                dispatcher.handle_dhclient6_command_old_ip6_prefix({
+                    'old_ip6_prefix': str(prefix),
+                })
+        self.assertEqual(dispatcher.my_wan_ip6_prefixes, {})
+        self.assertIsNone(dispatcher.my_lan_ip6_prefix)
 
 
 if __name__ == '__main__':

@@ -44,6 +44,14 @@ def _status_ok(options):
                 for value in statuses))
 
 
+def _valid_duid(value):
+    if not 3 <= len(value) <= 130:
+        return False
+    kind = struct.unpack_from("!H", value)[0]
+    minimum = {1: 9, 2: 7, 3: 5, 4: 18}.get(kind, 3)
+    return kind != 0 and len(value) >= minimum and (kind != 4 or len(value) == 18)
+
+
 class DhcpClient6(DhcpWorker):
     version = 6
 
@@ -119,6 +127,11 @@ class DhcpClient6(DhcpWorker):
             if len(data) < 4 or data[0] != expected:
                 return None
             options = _options(data[4:])
+            if any((code == 7 and len(value) != 1) or
+                   (code == 8 and len(value) != 2) or
+                   (code == 12 and len(value) != 16)
+                   for code, value in options):
+                return None
             packet = DHCP6(data)
             if packet.trid != transaction or not _status_ok(options):
                 return None
@@ -126,7 +139,7 @@ class DhcpClient6(DhcpWorker):
             servers = [v for c, v in options if c == 2]
             pds = [v for c, v in options if c == 25]
             if (clients != [self.duid] or len(servers) != 1
-                    or not 2 <= len(servers[0]) <= 130
+                    or not _valid_duid(servers[0])
                     or (server is not None and servers[0] != server)
                     or len(pds) != 1 or len(pds[0]) < 12):
                 return None
@@ -210,6 +223,8 @@ class DhcpClient6(DhcpWorker):
                 data, peer = sock.recvfrom(65535)
             except socket.timeout:
                 continue
+            if stop_event.is_set() or time.monotonic() >= deadline:
+                return None
             try:
                 address = ipaddress.IPv6Address(peer[0].split("%")[0])
                 if (peer[1] != 547 or address.is_multicast or address.is_unspecified
@@ -238,7 +253,7 @@ class DhcpClient6(DhcpWorker):
                     or prefix.is_link_local or prefix.network_address.is_unspecified
                     or type(preferred) is not int or type(valid) is not int
                     or not 0 <= preferred <= valid <= 0xffffffff
-                    or not 0 < t1 <= t2 < valid or not 2 <= len(server) <= 130
+                    or not 0 < t1 <= t2 < valid or not _valid_duid(server)
                     or not acquired <= now < acquired + valid
                     or not isinstance(dns, list)
                     or any(not isinstance(addr, str) or
@@ -331,5 +346,4 @@ class DhcpClient6(DhcpWorker):
                 if sock is not None:
                     sock.close()
             finally:
-                self._expire("STOP6" if stop_event.is_set() else "EXPIRE6",
-                             delete=False)
+                self._expire("STOP6", delete=False)

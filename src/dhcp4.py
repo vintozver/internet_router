@@ -1,7 +1,6 @@
 """A DHCPv4 client with an Ethernet bootstrap transport."""
 
 import ipaddress
-import logging
 import random
 import select
 import socket
@@ -9,8 +8,9 @@ import struct
 import time
 
 from scapy.layers.dhcp import BOOTP, DHCP
-from scapy.layers.inet import IP, UDP
+from scapy.layers.inet import IP, UDP, in4_chksum
 from scapy.layers.l2 import Ether
+from scapy.utils import checksum
 
 from .dhcp_common import DhcpWorker
 
@@ -84,6 +84,10 @@ class DhcpClient4(DhcpWorker):
                     or len(payload) < 240
                     or payload[236:240] != b"\x63\x82\x53\x63"):
                 return None
+            if checksum(bytes(ip)[:ip.ihl * 4]):
+                return None
+            if udp.chksum and in4_chksum(17, ip, bytes(udp)):
+                return None
             bootp = BOOTP(payload)
             if (bootp.op != 2 or bootp.htype != 1 or bootp.hlen != 6
                     or bootp.xid != xid or bytes(bootp.chaddr)[:6] != mac):
@@ -124,7 +128,7 @@ class DhcpClient4(DhcpWorker):
 
         def addresses(code, key):
             if code not in options:
-                return list(previous.get(key, []))
+                return [self._address(value) for value in previous.get(key, [])]
             return [self._address(socket.inet_ntoa(options[code][i:i + 4]))
                     for i in range(0, len(options[code]), 4)]
 
@@ -266,6 +270,11 @@ class DhcpClient4(DhcpWorker):
                     reply = self._decode(transport.recv(65535), xid, mac)
                 except BlockingIOError:
                     continue
+                # A reply arriving at the deadline cannot revive an expired lease.
+                if active and time.monotonic() >= deadlines[2]:
+                    continue
+                if phase == "REBOOTING" and time.monotonic() >= saved_deadline:
+                    continue
                 if reply is None or phase == "BOUND":
                     continue
                 if phase == "SELECTING":
@@ -310,7 +319,9 @@ class DhcpClient4(DhcpWorker):
                 phase, candidate = "BOUND", None
                 self._notify(reason, old=old, new=self._fields(lease))
         finally:
-            if transport is not None:
-                transport.close()
-            if active:
-                self._notify("STOP", old=self._fields(active))
+            try:
+                if transport is not None:
+                    transport.close()
+            finally:
+                if active:
+                    self._notify("STOP", old=self._fields(active))

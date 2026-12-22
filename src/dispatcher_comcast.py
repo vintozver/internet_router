@@ -146,7 +146,7 @@ class Dispatcher(BaseDispatcher):
                             address=str(self.my_lan_ip6_prefix[1]),
                             prefixlen=self.my_lan_ip6_prefix.prefixlen
                         )
-                except pyroute2.NetlinkError:
+                except (pyroute2.NetlinkError, IndexError):
                     logging.error('dhclient6_command could not delete old prefix first address')
 
                 self.my_lan_ip6_prefix = None
@@ -313,18 +313,20 @@ class Dispatcher(BaseDispatcher):
         ip_network = my_wan_ip4_address['subnet']
 
         with pyroute2.IPRoute() as netlink_route:
-            idx = netlink_route.link_lookup(ifname=self.wan_interface)[0]
-            try:
-                netlink_route.addr('del', index=idx, address=str(addr), prefixlen=ip_network.prefixlen)
-            except pyroute2.NetlinkError:
-                logging.warning('clean_ip4_addr: could not delete the address')
-
-            if len(my_wan_ip4_address['routers']) > 0:
-                router = my_wan_ip4_address['routers'][0]
+            indices = netlink_route.link_lookup(ifname=self.wan_interface)
+            if indices:
+                idx = indices[0]
                 try:
-                    netlink_route.route('del', dst='0.0.0.0/0', gateway=str(router), oif=idx)
+                    netlink_route.addr('del', index=idx, address=str(addr), prefixlen=ip_network.prefixlen)
                 except pyroute2.NetlinkError:
-                    logging.warning('clean_ip4_addr: could not delete the route')
+                    logging.warning('clean_ip4_addr: could not delete the address')
+
+                if len(my_wan_ip4_address['routers']) > 0:
+                    router = my_wan_ip4_address['routers'][0]
+                    try:
+                        netlink_route.route('del', dst='0.0.0.0/0', gateway=str(router), oif=idx)
+                    except pyroute2.NetlinkError:
+                        logging.warning('clean_ip4_addr: could not delete the route')
 
         rc, out, err = self.nft.cmd("list table ip nat")
         if rc == 0:
