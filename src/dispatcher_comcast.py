@@ -4,6 +4,7 @@ import logging
 import ipaddress
 import json
 import nftables
+from threading import Lock
 from .dispatcher import Dispatcher as BaseDispatcher
 from .wan_dhclient import WanDhcpClient4, WanDhcpClient6
 from .lan_ext import LanExt
@@ -18,6 +19,7 @@ class Dispatcher(BaseDispatcher):
 
     def __init__(self, wan_interface, lan_interface, state_dir):
         super(Dispatcher, self).__init__(state_dir)
+        self.client_lock = Lock()
 
         self.wan_dhclient4 = WanDhcpClient4(state_dir, wan_interface, self.handle_dhclient4_command)
         self.wan_dhclient6 = WanDhcpClient6(state_dir, wan_interface, self.handle_dhclient6_command)
@@ -49,43 +51,48 @@ class Dispatcher(BaseDispatcher):
     def add_interface(self, index, name):
         logging.info('Adding interface to the topology %d:%s' % (index, name))
 
-        with self.lock:
+        with self.client_lock:
+            if self.shutdown_event.is_set():
+                return
             if name == self.wan_interface:
                 self.wan_dhclient4.start()
                 self.wan_dhclient6.start()
-                self.update_tayga()
-                self.update_isc_bind()
-            elif name == self.lan_interface:
-                self.update_lan_ext()
-                self.update_tayga()
-                self.update_isc_bind()
-            else:
-                pass
+            with self.lock:
+                if name == self.wan_interface:
+                    self.update_tayga()
+                    self.update_isc_bind()
+                elif name == self.lan_interface:
+                    self.update_lan_ext()
+                    self.update_tayga()
+                    self.update_isc_bind()
 
     def remove_interface(self, index, name):
         logging.info('Trying to remove interface %d:%s' % (index, name))
 
-        with self.lock:
+        with self.client_lock:
             if name == self.wan_interface:
                 self.wan_dhclient4.stop()
                 self.wan_dhclient6.stop()
-                self.update_tayga()
-                self.update_isc_bind()
-            elif name == self.lan_interface:
-                self.update_lan_ext()
-                self.update_tayga()
-                self.update_isc_bind()
+            with self.lock:
+                if name == self.wan_interface:
+                    self.update_tayga()
+                    self.update_isc_bind()
+                elif name == self.lan_interface:
+                    self.update_lan_ext()
+                    self.update_tayga()
+                    self.update_isc_bind()
 
     def shutdown(self):
         super(Dispatcher, self).shutdown()
 
-        with self.lock:
-            for addr in list(self.my_wan_ip4_addresses.keys()):
-                self.remove_ip4_addr(addr)
+        with self.client_lock:
             self.wan_dhclient4.shutdown()
             self.wan_dhclient6.shutdown()
-            self.tayga.shutdown()
-            self.isc_bind.shutdown()
+            with self.lock:
+                for addr in list(self.my_wan_ip4_addresses.keys()):
+                    self.remove_ip4_addr(addr)
+                self.tayga.shutdown()
+                self.isc_bind.shutdown()
 
     def status(self) -> None:
         logging.info('Status: my WAN ip4 addresses: %s' % self.my_wan_ip4_addresses)
@@ -153,7 +160,7 @@ class Dispatcher(BaseDispatcher):
             self.my_wan_ip6_prefixes[subnet] = {'preferred_life': new_preferred_life, 'max_life': new_max_life}
 
             if subnet.prefixlen <= 64:
-                my_lan_ip6_prefix_gen = subnet.subnets(128 - 64 - subnet.prefixlen)
+                my_lan_ip6_prefix_gen = subnet.subnets(new_prefix=64)
                 self.my_lan_ip6_prefix = next(my_lan_ip6_prefix_gen)
             else:
                 self.my_lan_ip6_prefix = None
@@ -178,7 +185,7 @@ class Dispatcher(BaseDispatcher):
     def handle_dhclient6_command_old_ip6_rdnss(self, command_obj) -> None:
         rdnss_value = command_obj.get('old_dhcp6_name_servers')
         if rdnss_value is not None:
-            for rdnss_item in [ipaddress.IPv6Address(rdnss_value_item) for rdnss_value_item in rdnss_value.split(' ')]:
+            for rdnss_item in [ipaddress.IPv6Address(rdnss_value_item) for rdnss_value_item in rdnss_value.split()]:
                 try:
                     self.my_rdnss.remove(rdnss_item)
                 except KeyError:
@@ -187,7 +194,7 @@ class Dispatcher(BaseDispatcher):
     def handle_dhclient6_command_new_ip6_rdnss(self, command_obj) -> None:
         rdnss_value = command_obj.get('new_dhcp6_name_servers')
         if rdnss_value is not None:
-            for rdnss_item in [ipaddress.IPv6Address(rdnss_value_item) for rdnss_value_item in rdnss_value.split(' ')]:
+            for rdnss_item in [ipaddress.IPv6Address(rdnss_value_item) for rdnss_value_item in rdnss_value.split()]:
                 try:
                     self.my_rdnss.add(rdnss_item)
                 except KeyError:
@@ -235,8 +242,8 @@ class Dispatcher(BaseDispatcher):
                 return
 
             ttl = int(command_obj['new_dhcp_lease_time'])
-            routers = [ipaddress.IPv4Address(addr) for addr in command_obj.get('new_routers', '').split(' ')]
-            dns = [ipaddress.IPv4Address(addr) for addr in command_obj.get('new_domain_name_servers', '').split(' ')]
+            routers = [ipaddress.IPv4Address(addr) for addr in command_obj.get('new_routers', '').split()]
+            dns = [ipaddress.IPv4Address(addr) for addr in command_obj.get('new_domain_name_servers', '').split()]
 
             self.add_ip4_addr(ip_address, ip_network, ttl, routers, dns)
 
