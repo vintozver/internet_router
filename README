@@ -6,5 +6,65 @@ Operates in 2 modes:
 * comcast
 * centurylink
 
-Storage dir will contain DHCP, radvd files, current service state, control socket, dhclient script.
-dhclient script SHOULD be created by the user, MUST be executable file and SHOULD execute the dhclient script provided by this package.
+Storage dir contains service configuration, generated service files, DHCP lease
+state and the persistent DHCPv6 client identity. It must be writable by the
+router process and should not be writable by other users.
+
+WAN DHCP
+--------
+Comcast mode uses pyroute2's AsyncDHCPClient for DHCPv4 acquisition and lease
+management, with its asyncio event loop running in a dedicated worker thread.
+The adapter targets pyroute2 >=0.9.8,<0.10.
+DHCPv6 prefix delegation retains a separate Scapy-based worker: pyroute2 0.9.8's
+async DHCP client supports IPv4 only, not DHCPv6 IA_PD. Scapy is therefore still
+required. ISC dhclient, dhclient hook scripts and the old DHCP
+callback Unix sockets are no longer used. Remove any locally configured
+dhclient4_script/dhclient6_script wrappers and disable other DHCP clients on
+the WAN interface. PPP hooks for CenturyLink mode are unchanged.
+
+DHCPv4 performs discovery, request, renewal, rebinding and lease expiration.
+Pyroute2's Linux Ethernet raw socket receives replies before the interface has
+an IPv4 address, including unicast bootstrap replies. DHCPv6 requests prefix
+delegation (IA_PD), not a WAN address (IA_NA), and receives DNS server options.
+The dispatcher currently uses one delegated prefix of length /64 or shorter;
+the first usable prefix in a reply is selected and its first /64 serves the
+LAN. IPv6 default routes still come from router advertisements, not DHCPv6.
+The client preserves accept_ra=2 while forwarding is enabled.
+
+Pyroute2 manages IPv4 lease timers; the IPv6 worker uses a monotonic clock.
+Saved leases are only hints: IPv4 uses
+INIT-REBOOT and IPv6 uses Rebind to validate them before configuring addresses
+or prefixes after restart. DUID/IAID and leases are saved atomically in private
+per-interface JSON files. Keep the identity file across restarts. Stop removes
+installed lease state but retains saved hints; it does not send DHCP Release.
+IPv4 lease hints from the previous custom client are discarded on upgrade;
+pyroute2 acquires a fresh lease and subsequently revalidates its own saved state.
+Only callback hooks are registered with pyroute2; the dispatcher remains
+responsible for addresses, routes and NAT. Signal handlers and pidfiles are
+disabled in the threaded async client.
+Interface/socket failures are retried, and workers are interrupted on stop.
+Callbacks must return promptly; a worker that cannot stop within five seconds
+is reported as an error rather than permitting duplicate workers.
+
+Run on Linux with privileges for raw sockets (CAP_NET_RAW), privileged UDP
+ports (CAP_NET_BIND_SERVICE), and network configuration (CAP_NET_ADMIN).
+The existing service also needs permission to write its sysctls and manage its
+other subprocesses. DHCPv6 requires a usable WAN link-local IPv6 address.
+Allow DHCPv4 UDP client port 68/server port 67, DHCPv6 client port 546/server
+port 547, link-local multicast ff02::1:2, and the ICMPv6 traffic required for
+neighbor discovery and router advertisements. Do not run these clients across
+untrusted networks expecting authentication: ordinary DHCP is unauthenticated.
+The IPv4 transport requires Ethernet. DHCPv4 packet handling and protocol
+support follow pyroute2. DHCPv6 Rapid Commit is not supported.
+
+Validation
+----------
+Unit tests use Python's standard unittest and require pyroute2 and Scapy:
+  python -m unittest discover -s tests -v
+
+The network namespace integration tests are opt-in. Run from the repository
+root with root privileges, iproute2 and Scapy available to that Python:
+  sudo env RUN_DHCP_NETNS_TESTS=1 python -m unittest discover -s tests -p test_dhcp_netns.py -v
+
+They isolate DHCP traffic in temporary namespaces; they must never be pointed
+at a production WAN.
