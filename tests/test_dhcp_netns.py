@@ -87,7 +87,7 @@ def _server(version):
                     response_type = "offer"
                 elif message_type == 3:
                     assert exchanges and exchanges[0] == "DISCOVER", exchanges
-                    assert packet[BOOTP].xid == transaction
+                    transaction = packet[BOOTP].xid
                     assert options.get("requested_addr") == "192.0.2.10", options
                     assert options.get("server_id") == "192.0.2.1", options
                     exchanges.append("REQUEST")

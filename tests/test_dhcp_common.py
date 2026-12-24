@@ -96,9 +96,7 @@ class WorkerTests(unittest.TestCase):
 class DispatcherTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        pyroute2 = Mock()
-        pyroute2.NetlinkError = type('NetlinkError', (Exception,), {})
-        with patch.dict('sys.modules', {'pyroute2': pyroute2, 'nftables': Mock()}):
+        with patch.dict('sys.modules', {'nftables': Mock()}):
             cls.module = importlib.import_module('src.dispatcher_comcast')
 
     def dispatcher(self):

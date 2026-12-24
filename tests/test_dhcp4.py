@@ -1,459 +1,414 @@
-import ctypes
-import socket
+import asyncio
+import copy
+import errno
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from scapy.layers.dhcp import BOOTP, DHCP
-from scapy.layers.inet import IP, UDP
-from scapy.layers.l2 import Ether
+from pyroute2.dhcp import fsm, messages
+from pyroute2.dhcp.client import AsyncDHCPClient
+from pyroute2.dhcp.dhcp4msg import dhcp4msg
+from pyroute2.dhcp.enums.dhcp import MessageType
+from pyroute2.dhcp.hooks import Trigger, run_hooks
+from pyroute2.dhcp.leases import Lease, MissingOptionError
 
-from src.dhcp4 import DhcpClient4, _SockFprog
-
-
-MAC = b"\x02\x00\x00\x00\x00\x01"
-SERVER = "192.0.2.1"
-ADDRESS = "192.0.2.10"
+from src.dhcp4 import DhcpClient4
 
 
-def reply(xid=123, kind="ack", server=SERVER, address=ADDRESS,
-          lease=100, extra=(), mac=MAC):
-    options = [("message-type", kind), ("server_id", server),
-               ("subnet_mask", "255.255.255.0"), ("lease_time", lease)]
-    options += list(extra)
-    return bytes(Ether(src="02:00:00:00:00:02", dst="02:00:00:00:00:01") /
-                 IP(src=server, dst="255.255.255.255") /
-                 UDP(sport=67, dport=68) /
-                 BOOTP(op=2, htype=1, hlen=6, xid=xid, chaddr=mac,
-                       yiaddr=address) / DHCP(options=options + ["end"]))
+def ack(address="192.0.2.10", duration=600):
+    packet = dhcp4msg({
+        "op": 2, "yiaddr": address,
+        "options": {
+            "message_type": MessageType.ACK,
+            "server_id": "192.0.2.1",
+            "subnet_mask": "255.255.255.0",
+            "lease_time": duration,
+            "renewal_time": duration // 2,
+            "rebinding_time": duration * 7 // 8,
+            "router": ["192.0.2.1"],
+            "name_server": ["192.0.2.53", "192.0.2.54"],
+        },
+    })
+    packet.encode()
+    decoded = dhcp4msg(buf=packet.buf)
+    decoded.decode()
+    return decoded
 
 
-class Clock:
-    def __init__(self):
-        self.now = 0.
-
-    def monotonic(self):
-        return self.now
-
-    def time(self):
-        return 10000. + self.now
-
-
-class Transport:
-    def __init__(self, clock, handler, until):
-        self.clock = clock
-        self.handler = handler
-        self.until = until
-        self.queue = []
-        self.sent = []
-        self.closed = False
-
-    def bind(self, address):
-        self.bound = address
-
-    def setsockopt(self, level, option, value):
-        pass
-
-    def getsockname(self):
-        return ("eth-test", 0, 0, 1, MAC)
-
-    def setblocking(self, value):
-        pass
-
-    def send(self, data):
-        packet = Ether(data)
-        self.sent.append((self.clock.now, packet))
-        answer = self.handler(packet)
-        if answer:
-            self.queue.append(answer)
-
-    def recv(self, size):
-        return self.queue.pop(0)
-
-    def select(self, readers, writers, errors, timeout):
-        if self.queue:
-            return readers, [], []
-        self.clock.now += timeout
-        return [], [], []
-
-    def close(self):
-        self.closed = True
-
-
-class Dhcp4Tests(unittest.TestCase):
+class _Dhcp4Fixture(unittest.TestCase):
     def setUp(self):
-        self.callback = Mock()
-        self.client = DhcpClient4("unused-state", "eth-test", self.callback)
-        self.client._load_state = Mock(return_value=None)
-        self.client._save_state = Mock()
-        self.client._delete_state = Mock()
+        directory = tempfile.TemporaryDirectory(prefix="internet-router-dhcp4-", dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        self.state_dir = Path(directory.name)
+        self.events = []
+        self.worker = DhcpClient4(str(self.state_dir), "wan0", self.events.append)
+        self.lease_type = self.worker._lease_type()
 
-    def run_client(self, handler, until=2):
-        clock = Clock()
-        transport = Transport(clock, handler, until)
-        self.last_transport = transport
-        event = Mock()
-        event.is_set.side_effect = lambda: clock.now >= until
-        with patch("src.dhcp4.socket.socket", return_value=transport), \
-                patch("src.dhcp4.select.select", side_effect=transport.select), \
-                patch("src.dhcp4.time.monotonic", side_effect=clock.monotonic), \
-                patch("src.dhcp4.time.time", side_effect=clock.time), \
-                patch("src.dhcp4.random.getrandbits", return_value=123), \
-                patch("src.dhcp4.random.uniform", side_effect=lambda a, b: (a + b) / 2):
-            self.client._run(event)
-        self.assertTrue(transport.closed)
-        return transport
+    def lease(self, **kwargs):
+        return self.lease_type(
+            ack=ack(), interface="wan0", server_mac="02:00:00:00:00:01",
+            **kwargs)
 
-    def reasons(self):
-        return [call.args[0]["reason"] for call in self.callback.call_args_list]
+
+class Dhcp4Tests(_Dhcp4Fixture):
+    def test_real_decoded_ack_persistence_and_interface_isolation(self):
+        original = self.lease()
+        self.assertIsInstance(original, Lease)
+        original.dump()
+        saved = self.worker._load_state(self.worker._state_name)
+        self.assertIsInstance(saved["ack"], dict)
+        self.assertEqual(json.loads(json.dumps(saved)), saved)
+        restored = self.worker._lease_type().load("wan0")
+        self.assertEqual(restored.ip, original.ip)
+        self.assertEqual(restored.server_id, original.server_id)
+        self.assertEqual(restored.obtained, original.obtained)
+        self.assertEqual(restored.server_mac, original.server_mac)
+        self.assertEqual(restored.ack["options"], original.ack["options"])
+        other = DhcpClient4(str(self.state_dir), "wan1", Mock())
+        self.assertIsNone(other._lease_type().load("wan1"))
+        self.assertIsNotNone(self.lease_type.load("wan0"))
+        with open(self.worker._state_path(self.worker._state_name)) as stream:
+            self.assertEqual(json.load(stream), saved)
+
+    def test_invalid_or_expired_persistence_is_deleted(self):
+        self.lease().dump()
+        valid = self.worker._load_state(self.worker._state_name)
+        invalid = [
+            {"interface": "wan1"},
+            {"ack": []},
+            {"ack": {"yiaddr": "192.0.2.10", "options": []}},
+            {"server_mac": "bad"},
+            {"obtained": time.time() + 1000},
+            {"obtained": float("nan")},
+            {"obtained": time.time() - 1000},
+            {"obtained": "yesterday"},
+            {"extra": "not a lease field"},
+        ]
+        for changes in invalid:
+            with self.subTest(changes=changes):
+                saved = copy.deepcopy(valid)
+                saved.update(changes)
+                self.worker._save_state(self.worker._state_name, saved)
+                self.assertIsNone(self.lease_type.load("wan0"))
+                self.assertFalse(Path(self.worker._state_path(self.worker._state_name)).exists())
+        for key, value in (
+            ("message_type", 2), ("server_id", "not-an-address"),
+            ("subnet_mask", "255.0.255.0"), ("lease_time", 0),
+            ("lease_time", "600"), ("renewal_time", -1),
+            ("rebinding_time", 10), ("name_server", "192.0.2.53"),
+            ("router", ["224.0.0.1"]),
+        ):
+            with self.subTest(option=key, value=value):
+                saved = copy.deepcopy(valid)
+                saved["ack"]["options"][key] = value
+                self.worker._save_state(self.worker._state_name, saved)
+                self.assertIsNone(self.lease_type.load("wan0"))
+                self.assertFalse(Path(self.worker._state_path(self.worker._state_name)).exists())
+        for address in ("192.0.2.0", "192.0.2.255", "127.0.0.1", "bad"):
+            with self.subTest(address=address):
+                saved = copy.deepcopy(valid)
+                saved["ack"]["yiaddr"] = address
+                self.worker._save_state(self.worker._state_name, saved)
+                self.assertIsNone(self.lease_type.load("wan0"))
+        path = Path(self.worker._state_path(self.worker._state_name))
+        path.write_text("{bad json")
+        self.assertIsNone(self.lease_type.load("wan0"))
+        self.assertFalse(path.exists())
+
+    def test_infinite_lease_and_optional_dns_routers(self):
+        lease = self.lease()
+        lease.ack["options"]["lease_time"] = -1
+        for name in ("renewal_time", "rebinding_time", "router", "name_server"):
+            lease.ack["options"].pop(name)
+        lease.dump()
+        restored = self.lease_type.load("wan0")
+        self.assertIsNone(restored.expiration_in)
+        self.assertEqual(self.worker._fields(restored)["dhcp_lease_time"],
+                         "4294967295")
+        self.assertEqual(self.worker._fields(restored)["routers"], "")
+        self.assertEqual(self.worker._fields(restored)["domain_name_servers"], "")
+
+    def run_mock_client(self, sequence, fail=None):
+        stop = threading.Event()
+        config_seen = []
+
+        class Client:
+            _sender_task = None
+            _receiver_task = None
+
+            def __init__(inner, config):
+                inner.config = config
+                config_seen.append(config)
+
+            async def __aenter__(inner):
+                return inner
+
+            async def bootstrap(inner):
+                for trigger, packet in sequence:
+                    lease = inner.config.lease_type(
+                        ack=packet, interface="wan0",
+                        server_mac="02:00:00:00:00:01")
+                    lease.dump()
+                    await run_hooks(inner.config.hooks, lease, trigger)
+                if fail:
+                    raise fail
+                stop.set()
+
+            async def __aexit__(inner, *args):
+                pass
+
+        with patch("src.dhcp4.AsyncDHCPClient", Client):
+            self.worker._run(stop)
+        return config_seen[0]
+
+    def test_hook_translation_old_fields_and_no_automatic_configuration(self):
+        config = self.run_mock_client([
+            (Trigger.BOUND, ack()),
+            (Trigger.RENEWED, ack(duration=800)),
+            (Trigger.REBOUND, ack(address="192.0.2.11")),
+        ])
+        self.assertEqual([event["reason"] for event in self.events],
+                         ["BOUND", "RENEW", "REBIND", "STOP"])
+        bound, renewed, rebound, stopped = self.events
+        self.assertEqual(bound, {
+            "reason": "BOUND", "interface": "wan0",
+            "new_ip_address": "192.0.2.10",
+            "new_network_number": "192.0.2.0",
+            "new_subnet_mask": "255.255.255.0",
+            "new_dhcp_lease_time": "600",
+            "new_routers": "192.0.2.1",
+            "new_domain_name_servers": "192.0.2.53 192.0.2.54",
+        })
+        self.assertEqual(renewed["old_ip_address"], "192.0.2.10")
+        self.assertEqual(renewed["new_dhcp_lease_time"], "800")
+        self.assertEqual(rebound["old_dhcp_lease_time"], "800")
+        self.assertEqual(stopped["old_ip_address"], "192.0.2.11")
+        self.assertFalse(any(key.startswith("new_") for key in stopped))
+        self.assertFalse(config.handle_signals)
+        self.assertFalse(config.write_pidfile)
+        self.assertFalse(config.release)
+        self.assertEqual(len(config.hooks), 5)
+        self.assertTrue(all(item.func.__module__ == "src.dhcp4" for item in config.hooks))
+        self.assertIsNotNone(config.lease_type.load("wan0"))
+
+    def test_expiry_and_nak_delete_hints_without_double_cleanup(self):
+        for trigger in (Trigger.UNBOUND, Trigger.EXPIRED):
+            with self.subTest(trigger=trigger):
+                self.events.clear()
+                self.run_mock_client([(Trigger.BOUND, ack()), (trigger, ack())])
+                self.assertEqual([event["reason"] for event in self.events],
+                                 ["BOUND", "EXPIRE"])
+                self.assertEqual(self.events[-1]["old_ip_address"], "192.0.2.10")
+                self.assertIsNone(self.lease_type.load("wan0"))
+
+    def test_bootstrap_failure_still_notifies_stop_once(self):
+        with self.assertRaisesRegex(OSError, "failed"):
+            self.run_mock_client([(Trigger.BOUND, ack())], OSError("failed"))
+        self.assertEqual([event["reason"] for event in self.events], ["BOUND", "STOP"])
+        self.assertIsNotNone(self.lease_type.load("wan0"))
+
+    def test_stop_before_acquisition_does_not_invent_old_fields(self):
+        self.run_mock_client([])
+        self.assertEqual(self.events, [])
+
+    def test_invalid_runtime_lifetime_is_rejected_before_callback(self):
+        for duration in (-2, 0, "600", True):
+            with self.subTest(duration=duration):
+                packet = ack()
+                packet["options"]["lease_time"] = duration
+                with self.assertLogs("pyroute2.dhcp.hooks", level="ERROR"):
+                    with self.assertRaisesRegex(ValueError, "invalid lease time"):
+                        self.run_mock_client([(Trigger.BOUND, packet)])
+                self.assertEqual(self.events, [])
+
+
+class RealClientTests(_Dhcp4Fixture):
+    async def exercise_client(self, action):
+        stop = threading.Event()
+        socket = AsyncMock()
+        socket.l2addr = "02:00:00:00:00:02"
+        socket.get.side_effect = lambda: None
+
+        async def receive():
+            await asyncio.Future()
+
+        socket.get.side_effect = receive
+        actual_client = None
+
+        def create(config):
+            nonlocal actual_client
+            actual_client = AsyncDHCPClient(config)
+            return actual_client
+
+        with patch("pyroute2.dhcp.client.AsyncDHCP4Socket", return_value=socket), \
+                patch("src.dhcp4.AsyncDHCPClient", side_effect=create), \
+                patch.object(AsyncDHCPClient, "_register_signal_handlers") as signals:
+            task = asyncio.create_task(self.worker._run_client(stop))
+            try:
+                while actual_client is None or actual_client.state is fsm.State.OFF:
+                    await asyncio.sleep(0)
+                await action(actual_client, stop, socket)
+                stop.set()
+                await asyncio.wait_for(task, 2)
+            finally:
+                stop.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                signals.assert_not_called()
+                socket.__aexit__.assert_awaited_once()
+        return actual_client, socket
 
     @staticmethod
-    def exchange(packet, lease=100):
-        kind = dict(o for o in packet[DHCP].options if isinstance(o, tuple))["message-type"]
-        return reply(packet[BOOTP].xid, "offer" if kind == 1 else "ack", lease=lease)
+    def received(client, state, packet=None):
+        return messages.ReceivedDHCPMessage(
+            dhcp=packet or ack(), eth_src="02:00:00:00:00:01",
+            eth_dst="02:00:00:00:00:02",
+            ip_src="192.0.2.1", ip_dst="255.255.255.255",
+        )
 
-    def test_discovery_ack_and_stop_fields(self):
-        def handler(packet):
-            self.client._save_state.assert_not_called()
-            self.callback.assert_not_called()
-            return self.exchange(packet)
-        transport = self.run_client(handler)
-        self.assertEqual(self.reasons(), ["BOUND", "STOP"])
-        fields = self.callback.call_args_list[0].args[0]
-        self.assertEqual(fields["new_ip_address"], ADDRESS)
-        self.assertEqual(fields["new_network_number"], "192.0.2.0")
-        self.assertEqual(fields["new_subnet_mask"], "255.255.255.0")
-        self.assertEqual(fields["new_dhcp_lease_time"], "100")
-        self.assertEqual(fields["new_routers"], "")
-        self.assertEqual(fields["new_domain_name_servers"], "")
-        self.assertEqual(len(transport.sent), 2)
-        options = dict(o for o in transport.sent[1][1][DHCP].options if isinstance(o, tuple))
-        self.assertEqual(options["client_id"], b"\x01" + MAC)
-        self.assertEqual(options["requested_addr"], ADDRESS)
-        self.assertEqual(options["server_id"], SERVER)
-        self.client._save_state.assert_called_once()
-        self.client._delete_state.assert_not_called()
+    def test_real_lifecycle_renew_rebind_expiry_and_reacquire(self):
+        async def action(client, stop, socket):
+            await client.wait_for_state(fsm.State.SELECTING, timeout=1)
+            await client.transition(fsm.State.REQUESTING)
+            for state in (fsm.State.REQUESTING, fsm.State.RENEWING, fsm.State.REBINDING):
+                packet = ack()
+                packet["xid"] = client.xid.for_state(state)
+                msg = self.received(client, state, packet)
+                if state is not fsm.State.REQUESTING:
+                    await (client._renew() if state is fsm.State.RENEWING else client._rebind())
+                await client.ack_received(msg)
+            await client._expire_lease()
+            self.assertEqual(client.state, fsm.State.SELECTING)
+            self.assertIsNone(client.lease)
+            self.assertIsNone(self.lease_type.load("wan0"))
+            await client.transition(fsm.State.REQUESTING)
+            packet = ack()
+            packet["xid"] = client.xid.for_state(fsm.State.REQUESTING)
+            await client.ack_received(self.received(client, fsm.State.REQUESTING, packet))
 
-    def test_renewal_uses_ciaddr_and_unicast_server(self):
-        transport = self.run_client(lambda packet: self.exchange(packet, lease=8), until=5)
-        self.assertEqual(self.reasons(), ["BOUND", "RENEW", "STOP"])
-        renewal = transport.sent[-1][1]
-        self.assertEqual(renewal[IP].dst, SERVER)
-        self.assertEqual(renewal[BOOTP].ciaddr, ADDRESS)
-        options = dict(o for o in renewal[DHCP].options if isinstance(o, tuple))
-        self.assertNotIn("requested_addr", options)
-        self.assertNotIn("server_id", options)
-        self.assertEqual(self.callback.call_args_list[1].args[0]["old_ip_address"], ADDRESS)
+        asyncio.run(self.exercise_client(action))
+        self.assertEqual([event["reason"] for event in self.events],
+                         ["BOUND", "RENEW", "REBIND", "EXPIRE", "BOUND", "STOP"])
 
-    def test_rebinding_accepts_new_server(self):
-        def handler(packet):
-            if packet[BOOTP].ciaddr == "0.0.0.0":
-                return self.exchange(packet, lease=8)
-            if packet[IP].dst == "255.255.255.255":
-                return reply(server="192.0.2.2", lease=8)
-        transport = self.run_client(handler, until=8)
-        self.assertEqual(self.reasons(), ["BOUND", "REBIND", "STOP"])
-        self.assertEqual(transport.sent[-1][1][IP].dst, "255.255.255.255")
-        self.assertEqual(self.client._save_state.call_args.args[1]["server"], "192.0.2.2")
+    def test_real_restart_revalidates_hint_and_nak_discards_it(self):
+        self.lease().dump()
 
-    def test_silence_expires_lease_once_then_discovers(self):
-        requests = []
-        def handler(packet):
-            requests.append(packet)
-            if len(requests) <= 2:
-                return self.exchange(packet, lease=4)
-        transport = self.run_client(handler, until=5)
-        self.assertEqual(self.reasons(), ["BOUND", "EXPIRE"])
-        self.client._delete_state.assert_called_once()
-        self.assertEqual(transport.sent[-1][1][BOOTP].ciaddr, "0.0.0.0")
+        async def action(client, stop, socket):
+            await client.wait_for_state(fsm.State.REBOOTING, timeout=1)
+            self.assertEqual(self.events, [])
+            self.assertEqual(client.lease.ip, "192.0.2.10")
+            packet = ack()
+            packet["xid"] = client.xid.for_state(fsm.State.REBOOTING)
+            packet["options"]["message_type"] = MessageType.NAK
+            await client.nak_received(self.received(client, fsm.State.REBOOTING, packet))
+            self.assertEqual(client.state, fsm.State.SELECTING)
+            self.assertIsNone(client.lease)
+            self.assertIsNone(self.lease_type.load("wan0"))
 
-    def saved(self):
-        lease = self.client._lease(self.client._decode(reply(), 123, MAC))
-        lease.update(client_id=(b"\x01" + MAC).hex(), obtained_at=9990.)
-        return lease
+        asyncio.run(self.exercise_client(action))
+        self.assertEqual([event["reason"] for event in self.events], ["EXPIRE"])
+        self.assertNotIn("old_ip_address", self.events[0])
 
-    def test_reboot_revalidates_before_configuring(self):
-        self.client._load_state.return_value = self.saved()
-        def handler(packet):
-            self.callback.assert_not_called()
-            return reply()
-        transport = self.run_client(handler)
-        self.assertEqual(self.reasons(), ["REBOOT", "STOP"])
-        options = dict(o for o in transport.sent[0][1][DHCP].options if isinstance(o, tuple))
-        self.assertEqual(options["message-type"], 3)
-        self.assertEqual(options["requested_addr"], ADDRESS)
-        self.assertNotIn("server_id", options)
+    def test_real_restart_ack_is_bound_and_stop_is_bounded(self):
+        self.lease().dump()
+        elapsed = []
 
-    def test_reboot_silence_never_installs_and_falls_back(self):
-        self.client._load_state.return_value = self.saved()
-        transport = self.run_client(lambda packet: None, until=130)
-        self.callback.assert_not_called()
-        self.client._delete_state.assert_called()
-        types = [dict(o for o in p[DHCP].options if isinstance(o, tuple))["message-type"]
-                 for _, p in transport.sent]
-        self.assertEqual(types[:4], [3] * 4)
-        self.assertIn(1, types)
+        async def action(client, stop, socket):
+            await client.wait_for_state(fsm.State.REBOOTING, timeout=1)
+            packet = ack()
+            packet["xid"] = client.xid.for_state(fsm.State.REBOOTING)
+            await client.ack_received(self.received(client, fsm.State.REBOOTING, packet))
+            elapsed.append(time.monotonic())
+            stop.set()
 
-    def test_expired_or_wrong_identity_saved_lease_is_discarded(self):
-        for change in ({"obtained_at": 1.}, {"obtained_at": 20000.},
-                       {"client_id": "wrong"}):
-            with self.subTest(change=change):
-                saved = self.saved()
-                saved.update(change)
-                self.client._load_state.return_value = saved
-                transport = self.run_client(lambda packet: None)
-                options = dict(o for o in transport.sent[0][1][DHCP].options if isinstance(o, tuple))
-                self.assertEqual(options["message-type"], 1)
-        self.callback.assert_not_called()
+        asyncio.run(self.exercise_client(action))
+        self.assertLess(time.monotonic() - elapsed[0], 1)
+        self.assertEqual([event["reason"] for event in self.events], ["BOUND", "STOP"])
+        self.assertIsNotNone(self.lease_type.load("wan0"))
 
-    def test_nak_removes_bound_lease_and_restarts(self):
-        def handler(packet):
-            if packet[BOOTP].ciaddr != "0.0.0.0":
-                return reply(kind="nak", address="0.0.0.0")
-            return self.exchange(packet, lease=4)
-        self.run_client(handler, until=3)
-        self.assertEqual(self.reasons(), ["BOUND", "EXPIRE"])
-        self.client._delete_state.assert_called_once()
+    def test_real_sender_oserror_reaches_worker_and_closes_socket(self):
+        async def action(client, stop, socket):
+            socket.put.side_effect = OSError(errno.EBADF, "broken socket")
+            await client.wait_for_state(fsm.State.SELECTING, timeout=1)
+            await asyncio.sleep(0.3)
 
-    def test_unselected_server_ack_is_ignored(self):
-        def handler(packet):
-            kind = dict(o for o in packet[DHCP].options if isinstance(o, tuple))["message-type"]
-            return reply(kind="offer" if kind == 1 else "ack",
-                         server=SERVER if kind == 1 else "192.0.2.2")
-        self.run_client(handler)
-        self.callback.assert_not_called()
-        self.client._save_state.assert_not_called()
-
-    def test_finite_acquisition_retries_have_cooldown(self):
-        transport = self.run_client(lambda packet: None, until=130)
-        self.assertEqual(len(transport.sent), 6)
-        self.assertGreaterEqual(transport.sent[4][0] - transport.sent[3][0], 60)
-        self.callback.assert_not_called()
-
-    def test_socket_error_closes_and_notifies_stop_without_deleting_lease(self):
-        count = [0]
-        def handler(packet):
-            count[0] += 1
-            if count[0] > 2:
-                raise OSError("interface removed")
-            return self.exchange(packet, lease=4)
         with self.assertRaises(OSError):
-            self.run_client(handler, until=5)
-        self.assertTrue(self.last_transport.closed)
-        self.assertEqual(self.reasons(), ["BOUND", "STOP"])
-        self.client._delete_state.assert_not_called()
+            asyncio.run(self.exercise_client(action))
 
-    def test_packet_identity_ports_type_and_fragments(self):
-        changes = [(BOOTP, "xid", 1), (BOOTP, "op", 1),
-                   (BOOTP, "htype", 2), (BOOTP, "hlen", 5),
-                   (BOOTP, "chaddr", b"wrong!"), (UDP, "sport", 68),
-                   (UDP, "dport", 67), (IP, "frag", 1), (IP, "flags", "MF")]
-        for layer, field, value in changes:
-            with self.subTest(field=field, value=value):
-                packet = Ether(reply())
-                setattr(packet[layer], field, value)
-                self.assertIsNone(self.client._decode(bytes(packet), 123, MAC))
-        self.assertIsNotNone(self.client._decode(reply(), 123, MAC))
+    def test_transport_tasks_that_return_or_fail_are_reported(self):
+        async def check(name, failure):
+            async def stopped():
+                if failure:
+                    raise failure
 
-    def test_truncated_packets_never_raise(self):
-        data = reply()
-        for size in range(len(data)):
-            self.assertIsNone(self.client._decode(data[:size], 123, MAC), size)
+            task = asyncio.create_task(stopped())
+            await asyncio.sleep(0)
+            client = Mock(_sender_task=None, _receiver_task=None)
+            setattr(client, name, task)
+            with self.assertRaises(OSError):
+                self.worker._check_tasks(client)
+            self.assertIsNone(getattr(client, name))
 
-    def test_option_lengths_duplicates_overload_and_end(self):
-        invalid = [b"", b"\x35", b"\x35\x02\x05", b"\x35\x00\xff",
-                   b"\x35\x01\x05\x35\x01\x05\xff",
-                   b"\x35\x01\x05\x01\x03abc\xff",
-                   b"\x35\x01\x05\x03\x03abc\xff",
-                   b"\x35\x01\x05\x34\x01\x01\xff",
-                   b"\x35\x01\x05\xff\x01", b"\x35\x01\x05"]
-        for data in invalid:
-            with self.subTest(data=data), self.assertRaises(ValueError):
-                self.client._options(data)
-        self.assertEqual(self.client._options(b"\x00\x35\x01\x05\xff\x00")[53], b"\x05")
+        for name in ("_sender_task", "_receiver_task"):
+            for failure in (None, OSError(errno.ENETDOWN, "interface down")):
+                with self.subTest(task=name, failure=failure):
+                    asyncio.run(check(name, failure))
 
-    def test_invalid_leases_and_subnets(self):
-        for address, lease, extra in [
-                (ADDRESS, 0, ()), ("192.0.2.0", 10, ()),
-                ("192.0.2.255", 10, ()), ("224.0.0.1", 10, ()),
-                (ADDRESS, 10, (("renewal_time", 9), ("rebinding_time", 8))),
-                (ADDRESS, 10, (("router", "198.51.100.1"),))]:
-            with self.subTest(address=address, lease=lease, extra=extra):
-                decoded = self.client._decode(reply(address=address, lease=lease, extra=extra), 123, MAC)
-                with self.assertRaises(ValueError):
-                    self.client._lease(decoded)
+    def test_both_failed_tasks_are_consumed_before_context_cleanup(self):
+        async def check():
+            async def fail():
+                raise OSError(errno.EBADF, "broken socket")
 
-    def test_noncontiguous_mask_and_missing_lease_rejected(self):
-        decoded = self.client._decode(reply(), 123, MAC)
-        decoded["options"][1] = socket.inet_aton("255.0.255.0")
-        with self.assertRaises(ValueError):
-            self.client._lease(decoded)
-        decoded = self.client._decode(reply(), 123, MAC)
-        del decoded["options"][51]
-        with self.assertRaises(ValueError):
-            self.client._lease(decoded)
+            sender = asyncio.create_task(fail())
+            receiver = asyncio.create_task(fail())
+            await asyncio.sleep(0)
+            client = Mock(_sender_task=sender, _receiver_task=receiver)
+            with self.assertRaises(OSError):
+                self.worker._check_tasks(client)
+            self.assertIsNone(client._sender_task)
+            self.assertIsNone(client._receiver_task)
 
-    def test_timers_short_leases_and_optional_lists(self):
-        decoded = self.client._decode(
-            reply(lease=1, extra=(("router", SERVER),
-                                  ("name_server", "203.0.113.53"))), 123, MAC)
-        lease = self.client._lease(decoded)
-        self.assertEqual((lease["t1"], lease["t2"]), (.5, .875))
-        self.assertEqual(self.client._fields(lease)["routers"], SERVER)
-        self.assertEqual(self.client._fields(lease)["domain_name_servers"], "203.0.113.53")
+        asyncio.run(check())
 
-    def test_bad_client_identifier_and_missing_server_are_rejected(self):
-        self.assertIsNone(self.client._decode(
-            reply(extra=(("client_id", b"wrong"),)), 123, MAC))
-        raw = bytearray(reply())
-        # Replacing server identifier with an unknown option leaves valid TLV framing.
-        index = raw.index(b"\x36\x04" + socket.inet_aton(SERVER), 282)
-        raw[index] = 200
-        self.assertIsNone(self.client._decode(bytes(raw), 123, MAC))
+    def test_transport_failure_when_stop_is_set_still_closes_socket(self):
+        async def action(client, stop, socket):
+            async def fail(message):
+                stop.set()
+                raise OSError(errno.EBADF, "broken socket")
 
-    def test_bad_checksums_and_inconsistent_lengths_are_rejected(self):
-        for layer, field, value in [(IP, "chksum", 1), (UDP, "chksum", 1),
-                                    (UDP, "len", 10), (IP, "len", 100)]:
-            with self.subTest(field=field, layer=layer):
-                packet = Ether(reply())
-                setattr(packet[layer], field, value)
-                self.assertIsNone(self.client._decode(bytes(packet), 123, MAC))
+            socket.put.side_effect = fail
+            await client.wait_for_state(fsm.State.SELECTING, timeout=1)
+            await asyncio.sleep(0.01)
 
-    def test_corrupt_persisted_optional_addresses_do_not_get_installed(self):
-        saved = self.saved()
-        saved["dns"] = ["not-an-address"]
-        self.client._load_state.return_value = saved
-        transport = self.run_client(lambda packet: None)
-        options = dict(o for o in transport.sent[0][1][DHCP].options if isinstance(o, tuple))
-        self.assertEqual(options["message-type"], 1)
-        self.callback.assert_not_called()
-        self.client._delete_state.assert_called_once()
+        with self.assertRaises(OSError):
+            asyncio.run(self.exercise_client(action))
 
-    def test_wrong_address_ack_is_not_installed(self):
-        def handler(packet):
-            kind = dict(o for o in packet[DHCP].options if isinstance(o, tuple))["message-type"]
-            return reply(kind="offer" if kind == 1 else "ack",
-                         address=ADDRESS if kind == 1 else "192.0.2.11")
-        self.run_client(handler)
-        self.callback.assert_not_called()
-        self.client._save_state.assert_not_called()
+    def test_invalid_subnet_hook_failure_reaches_worker_and_closes_socket(self):
+        for mask in (None, "255.0.255.0"):
+            with self.subTest(mask=mask):
+                async def action(client, stop, socket):
+                    await client.wait_for_state(fsm.State.SELECTING, timeout=1)
+                    await client.transition(fsm.State.REQUESTING)
+                    packet = ack()
+                    packet["xid"] = client.xid.for_state(fsm.State.REQUESTING)
+                    if mask is None:
+                        del packet["options"]["subnet_mask"]
+                    else:
+                        packet["options"]["subnet_mask"] = mask
+                    await client.ack_received(
+                        self.received(client, fsm.State.REQUESTING, packet))
+                    self.assertEqual(client.state, fsm.State.BOUND)
+                    await asyncio.sleep(0.3)
 
-    def test_reboot_nak_does_not_install_cached_configuration(self):
-        self.client._load_state.return_value = self.saved()
-        def handler(packet):
-            return reply(kind="nak", address="0.0.0.0")
-        self.run_client(handler, until=1)
-        self.callback.assert_not_called()
-        self.client._save_state.assert_not_called()
-        self.client._delete_state.assert_called_once()
-
-    def test_zero_udp_checksum_is_permitted_by_ipv4(self):
-        packet = Ether(reply())
-        packet[UDP].chksum = 0
-        self.assertIsNotNone(self.client._decode(bytes(packet), 123, MAC))
-
-    def filter_instructions(self):
-        captured = []
-        transport = Mock()
-        def capture(level, option, value):
-            self.assertEqual((level, option), (socket.SOL_SOCKET, 26))
-            self.assertIsInstance(value, bytes)
-            self.assertEqual(len(value), ctypes.sizeof(_SockFprog))
-            program = _SockFprog.from_buffer_copy(value)
-            captured.extend((instruction.code, instruction.jt, instruction.jf,
-                             instruction.k)
-                            for instruction in program.filter[:program.len])
-        transport.setsockopt.side_effect = capture
-        self.client._attach_filter(transport)
-        transport.setsockopt.assert_called_once()
-        return captured
-
-    @staticmethod
-    def evaluate_filter(instructions, data):
-        accumulator = index = pc = 0
-        while pc < len(instructions):
-            code, jt, jf, value = instructions[pc]
-            pc += 1
-            if code in (0x28, 0x30, 0x48, 0xb1):
-                offset = value + (index if code == 0x48 else 0)
-                size = 2 if code in (0x28, 0x48) else 1
-                if offset + size > len(data):
-                    return 0
-                loaded = int.from_bytes(data[offset:offset + size], "big")
-                if code == 0xb1:
-                    index = (loaded & 15) * 4
-                else:
-                    accumulator = loaded
-            elif code == 0x54:
-                accumulator &= value
-            elif code in (0x15, 0x35, 0x45):
-                condition = {0x15: accumulator == value,
-                             0x35: accumulator >= value,
-                             0x45: bool(accumulator & value)}[code]
-                pc += jt if condition else jf
-            elif code == 0x06:
-                return value
-            else:
-                raise AssertionError("unexpected filter instruction")
-        raise AssertionError("filter did not terminate")
-
-    def test_attached_kernel_filter_accepts_only_unfragmented_dhcp_replies(self):
-        instructions = self.filter_instructions()
-        packet = reply()
-        self.assertGreater(self.evaluate_filter(instructions, packet), 0)
-        for offset, value in [(12, 0x86), (14, 0x65), (14, 0x44),
-                              (23, 6), (20, 0x20), (20, 1), (21, 1),
-                              (34, 1), (35, 68), (36, 1), (37, 67)]:
-            with self.subTest(offset=offset, value=value):
-                changed = bytearray(packet)
-                changed[offset] = value
-                self.assertEqual(self.evaluate_filter(instructions, changed), 0)
-        for size in range(38):
-            self.assertEqual(self.evaluate_filter(instructions, packet[:size]), 0)
-        packet_df = bytearray(packet)
-        packet_df[20] = 0x40
-        self.assertGreater(self.evaluate_filter(instructions, packet_df), 0)
-
-    def test_kernel_filter_and_decoder_handle_variable_ip_header_size(self):
-        packet = Ether(reply())
-        packet[IP].options = b"\x01" * 4
-        del packet[IP].ihl
-        del packet[IP].len
-        del packet[IP].chksum
-        raw = bytes(packet)
-        self.assertGreater(self.evaluate_filter(self.filter_instructions(), raw), 0)
-        self.assertIsNotNone(self.client._decode(raw, 123, MAC))
-        changed = bytearray(raw)
-        changed[41] = 67
-        self.assertEqual(self.evaluate_filter(self.filter_instructions(), changed), 0)
-        self.assertIsNone(self.client._decode(changed, 123, MAC))
-
-    def test_cheap_guard_discards_unrelated_traffic_without_scapy_parsing(self):
-        packet = bytearray(reply())
-        packet[23] = 6
-        with patch("src.dhcp4.Ether", side_effect=AssertionError("Scapy invoked")):
-            self.assertIsNone(self.client._decode(bytes(packet), 123, MAC))
-            self.assertIsNone(self.client._decode(b"", 123, MAC))
-            packet[23] = 17
-            packet[37] = 67
-            self.assertIsNone(self.client._decode(bytes(packet), 123, MAC))
-
-    def test_filter_attach_failure_closes_socket_and_propagates_for_retry(self):
-        transport = Mock()
-        transport.setsockopt.side_effect = OSError("filter rejected")
-        with patch("src.dhcp4.socket.socket", return_value=transport), \
-                self.assertRaises(OSError):
-            self.client._run(Mock())
-        transport.bind.assert_not_called()
-        transport.close.assert_called_once()
-
-    def test_bound_client_drains_unsolicited_reply_without_scapy_parsing(self):
-        def callback(fields):
-            if fields["reason"] == "BOUND":
-                self.last_transport.queue.append(reply())
-        self.callback.side_effect = callback
-        with patch.object(self.client, "_decode", wraps=self.client._decode) as decode:
-            self.run_client(self.exchange)
-        self.assertEqual(decode.call_count, 2)
+                with self.assertLogs("pyroute2.dhcp.hooks", level="ERROR"):
+                    with self.assertRaises((ValueError, MissingOptionError)):
+                        asyncio.run(self.exercise_client(action))
+                self.assertEqual(self.events, [])
 
 
 if __name__ == "__main__":
